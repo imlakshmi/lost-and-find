@@ -1,0 +1,273 @@
+// Campus Lost and Found: the app's brain.
+// It talks to the Firestore database directly from the browser.
+import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js";
+import {
+  getFirestore, collection, addDoc, onSnapshot, query, orderBy, limit,
+  doc, updateDoc, deleteDoc, serverTimestamp
+} from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
+import { firebaseConfig, AI_MATCHING } from "./firebase-config.js";
+
+const CATEGORIES = ["Wallet or bag", "Phone or electronics", "Keys", "ID card", "Bottle", "Books or stationery", "Clothing", "Other"];
+const PLACES = ["Library", "Canteen", "Classroom block", "Computer lab", "Ground", "Parking", "Hostel", "Other"];
+
+const $ = (id) => document.getElementById(id);
+let allItems = [];      // every report from the database (kept up to date live)
+let photoData = "";     // the small photo of the current report
+let firstLoad = true;
+
+// ---------- 0. Fill the dropdowns ----------
+for (const c of CATEGORIES) { $("category").add(new Option(c)); $("fCategory").add(new Option(c)); }
+for (const p of PLACES) { $("place").add(new Option(p)); $("fPlace").add(new Option(p)); }
+$("date").value = new Date().toISOString().slice(0, 10);
+
+// ---------- 1. Connect to Firebase ----------
+if (firebaseConfig.projectId === "PASTE_HERE") {
+  showSetup("Step 2 is not done yet: open <b>firebase-config.js</b> and paste your Firebase settings.");
+  throw new Error("Firebase settings missing");
+}
+const app = initializeApp(firebaseConfig);
+const db = getFirestore(app);
+const itemsRef = collection(db, "items");
+
+// ---------- 2. READ: live list (real-time) ----------
+// onSnapshot runs again by itself whenever ANYONE adds or changes a report.
+const newestFirst = query(itemsRef, orderBy("createdAt", "desc"), limit(200));
+onSnapshot(newestFirst, (snapshot) => {
+  $("live").textContent = "● Live";
+  $("live").className = "live on";
+  const newIds = [];
+  snapshot.docChanges().forEach((change) => {
+    if (change.type === "added" && !firstLoad) newIds.push(change.doc.id);
+  });
+  allItems = snapshot.docs.map((d) => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }));
+  showList(newIds);
+  firstLoad = false;
+}, (error) => {
+  $("live").textContent = "Offline";
+  $("live").className = "live off";
+  showSetup(explain(error));
+});
+
+// ---------- 3. CREATE: save a new report ----------
+$("photo").addEventListener("change", async () => {
+  const file = $("photo").files[0];
+  photoData = file ? await shrinkPhoto(file) : "";
+  $("preview").src = photoData;
+  $("preview").hidden = !photoData;
+});
+
+$("itemForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const item = {
+    title: $("title").value.trim(),
+    type: document.querySelector("input[name=type]:checked").value,
+    category: $("category").value,
+    place: $("place").value,
+    date: $("date").value,
+    contact: $("contact").value.trim(),
+    photo: photoData,
+    aiDescription: ""
+  };
+  if (!item.title) return setMsg("Please type what the item is.", "error");
+
+  $("saveBtn").disabled = true;
+  $("matchBox").hidden = true;
+  let matches = null;
+
+  // Optional AI: describe the photo and look for matches BEFORE saving
+  if (AI_MATCHING) {
+    setMsg("AI is looking at the item and checking for matches...", "");
+    try {
+      const result = await askAI(item);
+      item.aiDescription = result.description.slice(0, 300);
+      matches = result.matches;
+    } catch (e) {
+      setMsg("AI did not work (" + e.message + "). Saving without AI...", "error");
+    }
+  }
+
+  try {
+    await addDoc(itemsRef, { ...item, status: "open", createdAt: serverTimestamp() });
+    setMsg("Saved! Everyone can see it now.", "ok");
+    $("itemForm").reset();
+    $("date").value = new Date().toISOString().slice(0, 10);
+    photoData = "";
+    $("preview").hidden = true;
+    if (matches) showMatches(matches);
+  } catch (error) {
+    setMsg(explain(error), "error");
+  }
+  $("saveBtn").disabled = false;
+});
+
+// ---------- 4. UPDATE and DELETE ----------
+async function markReturned(id) {
+  if (!confirm("Mark this item as returned to its owner?")) return;
+  try { await updateDoc(doc(db, "items", id), { status: "returned" }); }
+  catch (error) { alert(explain(error)); }
+}
+
+async function removeItem(id) {
+  if (!confirm("Delete this report for everyone?")) return;
+  try { await deleteDoc(doc(db, "items", id)); }
+  catch (error) { alert(explain(error)); }
+}
+
+// ---------- 5. FILTERS (category, place, lost/found, status, search) ----------
+for (const id of ["fType", "fCategory", "fPlace", "fStatus"]) $(id).addEventListener("change", () => showList());
+$("fSearch").addEventListener("input", () => showList());
+
+function showList(newIds = []) {
+  const type = $("fType").value, cat = $("fCategory").value, place = $("fPlace").value;
+  const status = $("fStatus").value, words = $("fSearch").value.toLowerCase();
+
+  const shown = allItems.filter((it) =>
+    (!type || it.type === type) &&
+    (!cat || it.category === cat) &&
+    (!place || it.place === place) &&
+    (!status || it.status === status) &&
+    (!words || (it.title + " " + it.aiDescription + " " + it.contact).toLowerCase().includes(words))
+  );
+
+  $("count").textContent = "(" + shown.length + ")";
+  $("list").innerHTML = shown.length ? "" : '<p class="muted">No reports match these filters.</p>';
+  for (const it of shown) $("list").append(makeCard(it, newIds.includes(it.id)));
+}
+
+function makeCard(it, isNew) {
+  const card = document.createElement("div");
+  card.className = "item" + (it.status === "returned" ? " returned" : "") + (isNew ? " flash" : "");
+  card.id = "item-" + it.id;
+  if (isNew) setTimeout(() => card.classList.remove("flash"), 3000);
+
+  const picture = it.photo ? '<img src="' + it.photo + '" alt="">' : '<div class="noimg">No photo</div>';
+  const badge = it.status === "returned"
+    ? '<span class="badge returned">RETURNED</span>'
+    : '<span class="badge ' + it.type + '">' + it.type.toUpperCase() + "</span>";
+  card.innerHTML = picture +
+    '<div class="info">' + badge + "<b>" + safe(it.title) + "</b><br>" +
+    '<span class="muted">' + safe(it.category) + " · " + safe(it.place) + " · " + safe(it.date) + "</span>" +
+    (it.contact ? "<br>Contact: " + safe(it.contact) : "") +
+    (it.aiDescription ? '<div class="ai">AI: ' + safe(it.aiDescription) + "</div>" : "") +
+    '<div class="actions"></div></div>';
+
+  const actions = card.querySelector(".actions");
+  if (it.status === "open") {
+    addButton(actions, "Mark as returned", "", () => markReturned(it.id));
+    if (AI_MATCHING) addButton(actions, "Find matches", "light", () => findMatchesFor(it));
+  } else {
+    addButton(actions, "Delete", "danger", () => removeItem(it.id));
+  }
+  return card;
+}
+
+function addButton(parent, text, style, onClick) {
+  const b = document.createElement("button");
+  b.textContent = text;
+  b.className = "small " + style;
+  b.onclick = onClick;
+  parent.append(b);
+}
+
+// ---------- 6. AI MATCHING (ready code: switch on in firebase-config.js) ----------
+async function askAI(item, skipId) {
+  const opposite = item.type === "lost" ? "found" : "lost";
+  const candidates = allItems
+    .filter((it) => it.type === opposite && it.status === "open" && it.id !== skipId)
+    .slice(0, 10)
+    .map((it) => ({
+      id: it.id, title: it.title, category: it.category, place: it.place, date: it.date,
+      description: it.aiDescription, photo: it.photo ? it.photo.split(",")[1] : ""
+    }));
+
+  const reply = await fetch("/api/match", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      item: { type: item.type, title: item.title, category: item.category, place: item.place,
+              date: item.date, photo: item.photo ? item.photo.split(",")[1] : "" },
+      candidates
+    })
+  });
+  if (reply.status === 404) throw new Error("api/match.js is missing on Vercel");
+  const data = await reply.json().catch(() => ({}));
+  if (!reply.ok) throw new Error(data.error || "error " + reply.status);
+  return data;
+}
+
+async function findMatchesFor(it) {
+  $("matchBox").hidden = false;
+  $("matchList").innerHTML = '<p class="muted">AI is checking matches for "' + safe(it.title) + '"...</p>';
+  $("matchBox").scrollIntoView({ behavior: "smooth" });
+  try { showMatches((await askAI(it, it.id)).matches); }
+  catch (e) { $("matchList").innerHTML = '<p class="msg error">AI did not work: ' + safe(e.message) + "</p>"; }
+}
+
+function showMatches(matches) {
+  $("matchBox").hidden = false;
+  $("matchList").innerHTML = matches.length ? "" : '<p class="muted">No likely matches yet. The AI will check again when you click "Find matches" later.</p>';
+  for (const m of matches) {
+    const it = allItems.find((x) => x.id === m.id);
+    if (!it) continue;
+    const box = document.createElement("div");
+    box.className = "match";
+    box.innerHTML = "<b>" + m.score + "% match:</b> " + safe(it.title) + " (" + it.type + " at " + safe(it.place) + ")<br>" +
+      '<span class="muted">' + safe(m.reason) + "</span>";
+    box.onclick = () => {
+      $("fStatus").value = ""; $("fType").value = ""; $("fCategory").value = ""; $("fPlace").value = ""; $("fSearch").value = "";
+      showList();
+      const card = $("item-" + it.id);
+      if (card) { card.scrollIntoView({ behavior: "smooth", block: "center" }); card.classList.add("flash"); setTimeout(() => card.classList.remove("flash"), 2000); }
+    };
+    $("matchList").append(box);
+  }
+}
+
+// ---------- 7. DESKTOP APP (install button) ----------
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+let installPrompt = null;
+window.addEventListener("beforeinstallprompt", (event) => {
+  event.preventDefault();
+  installPrompt = event;
+  $("installBtn").hidden = false;
+});
+$("installBtn").addEventListener("click", async () => {
+  if (!installPrompt) return;
+  installPrompt.prompt();
+  await installPrompt.userChoice;
+  installPrompt = null;
+  $("installBtn").hidden = true;
+});
+
+// ---------- Helpers ----------
+// Make the photo small (max 400 px) so it fits inside the database for free
+function shrinkPhoto(file) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, 400 / Math.max(img.width, img.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(img.src);
+      resolve(canvas.toDataURL("image/jpeg", 0.6));
+    };
+    img.onerror = () => { setMsg("That file is not a photo. Please choose a JPG or PNG.", "error"); resolve(""); };
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+// Turn database errors into simple messages
+function explain(error) {
+  if (error.code === "permission-denied") return "The database said no (permission denied). Check your security rules (Step 4), or the rules' 30-day test mode has ended.";
+  if (error.code === "failed-precondition" || error.code === "not-found") return "Database not found. Did you click 'Create database' in Firestore (Step 1)?";
+  if (error.code === "unavailable") return "No internet connection. Changes will be sent when you are back online.";
+  return "Database error: " + (error.message || error);
+}
+
+function setMsg(text, kind) { $("formMsg").textContent = text; $("formMsg").className = "msg " + kind; }
+function showSetup(html) { $("setupMsg").innerHTML = html; $("setupMsg").hidden = false; }
+function safe(text) {
+  return String(text ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}

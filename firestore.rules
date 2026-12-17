@@ -1,0 +1,39 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Checks that a new report has only our fields, with sensible sizes
+    function isValidItem(d) {
+      return d.keys().hasOnly(['title','type','category','place','date','contact','photo','aiDescription','status','createdAt'])
+        && d.keys().hasAll(['title','type','category','place','date','contact','photo','aiDescription','status','createdAt'])
+        && d.title is string && d.title.size() > 0 && d.title.size() <= 60
+        && d.type in ['lost', 'found']
+        && d.category is string && d.category.size() <= 40
+        && d.place is string && d.place.size() <= 40
+        && d.date is string && d.date.size() == 10
+        && d.contact is string && d.contact.size() <= 80
+        && d.photo is string && d.photo.size() <= 150000
+        && d.aiDescription is string && d.aiDescription.size() <= 300
+        && d.status == 'open'
+        && d.createdAt == request.time;
+    }
+
+    match /items/{itemId} {
+      // READ: anyone can see the list
+      allow read: if true;
+
+      // CREATE: only a correct, complete report
+      allow create: if isValidItem(request.resource.data);
+
+      // UPDATE: only "open" -> "returned". Nothing else can be changed.
+      allow update: if resource.data.status == 'open'
+        && request.resource.data.status == 'returned'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']);
+
+      // DELETE: only reports that are already returned (clean-up)
+      allow delete: if resource.data.status == 'returned';
+    }
+
+    // Everything else in the database is locked
+  }
+}
