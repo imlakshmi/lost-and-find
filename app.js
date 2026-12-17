@@ -3,8 +3,11 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js";
 import {
   getFirestore, collection, addDoc, onSnapshot, query, orderBy, limit,
-  doc, updateDoc, deleteDoc, serverTimestamp
+  doc, getDoc, updateDoc, deleteDoc, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
+import {
+  getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged
+} from "https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js";
 
 const CATEGORIES = ["Wallet or bag", "Phone or electronics", "Keys", "ID card", "Bottle", "Books or stationery", "Clothing", "Other"];
 const PLACES = ["Library", "Canteen", "Classroom block", "Computer lab", "Ground", "Parking", "Hostel", "Other"];
@@ -13,6 +16,7 @@ const $ = (id) => document.getElementById(id);
 let allItems = [];      // every report from the database (kept up to date live)
 let photoData = "";     // the small photo of the current report
 let firstLoad = true;
+let adminEmail = "";    // filled when a college office admin signs in
 
 // ---------- 0. Fill the dropdowns ----------
 for (const c of CATEGORIES) { $("category").add(new Option(c)); $("fCategory").add(new Option(c)); }
@@ -35,6 +39,7 @@ if (!firebaseConfig || !firebaseConfig.projectId || firebaseConfig.projectId ===
 const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
 const itemsRef = collection(db, "items");
+const auth = getAuth(app);
 
 // ---------- 2. READ: live list (real-time) ----------
 // onSnapshot runs again by itself whenever ANYONE adds or changes a report.
@@ -95,7 +100,7 @@ $("itemForm").addEventListener("submit", async (event) => {
   }
 
   try {
-    await addDoc(itemsRef, { ...item, status: "open", createdAt: serverTimestamp() });
+    await addDoc(itemsRef, { ...item, status: "open", claimedBy: "", createdAt: serverTimestamp() });
     setMsg("Saved! Everyone can see it now.", "ok");
     $("itemForm").reset();
     $("date").value = new Date().toISOString().slice(0, 10);
@@ -111,10 +116,38 @@ $("itemForm").addEventListener("submit", async (event) => {
 });
 
 // ---------- 4. UPDATE and DELETE ----------
-async function markReturned(id) {
-  if (!confirm("Mark this item as returned to its owner?")) return;
-  try { await updateDoc(doc(db, "items", id), { status: "returned" }); }
+// CLAIM: the owner says "This is mine" (or a finder says "I found this").
+// The item becomes CLAIMED for everyone. They meet at the contact place, and the
+// finder asks a secret detail (what is inside, a sticker, a scratch) before handing it over.
+async function claimItem(it) {
+  const question = it.type === "found"
+    ? "This is yours? Type your name and class so the finder knows who will collect it.\n(e.g. Priya, BCA 2nd year A. No phone numbers.)"
+    : "You found this? Type your name and class so the owner knows who has it.\n(e.g. Rahul, BCA 1st year B. No phone numbers.)";
+  const name = (prompt(question) || "").trim();
+  if (name.length < 2) return;
+  try { await updateDoc(doc(db, "items", it.id), { status: "claimed", claimedBy: name.slice(0, 60) }); }
   catch (error) { alert(explain(error)); }
+}
+
+// The finder checked and it was NOT the real owner: make the item open again
+async function rejectClaim(id) {
+  if (!confirm("The details did not match? This makes the item open again for others to claim.")) return;
+  try { await updateDoc(doc(db, "items", id), { status: "open", claimedBy: "" }); }
+  catch (error) { alert(explain(error)); }
+}
+
+// HAND OVER (admin only): record who got the item, which admin gave it, and when
+async function markReturned(it) {
+  const name = (prompt("Handed over to (name and class). Check their ID card first.", it.claimedBy || "") || "").trim();
+  if (name.length < 2) return;
+  try {
+    await updateDoc(doc(db, "items", it.id), {
+      status: "returned",
+      handedOverTo: name.slice(0, 60),
+      handedOverBy: adminEmail,
+      returnedAt: serverTimestamp()
+    });
+  } catch (error) { alert(explain(error)); }
 }
 
 async function removeItem(id) {
@@ -135,7 +168,7 @@ function showList(newIds = []) {
     (!type || it.type === type) &&
     (!cat || it.category === cat) &&
     (!place || it.place === place) &&
-    (!status || it.status === status) &&
+    (!status || (status === "open" ? it.status !== "returned" : it.status === status)) &&
     (!words || (it.title + " " + it.aiDescription + " " + it.contact).toLowerCase().includes(words))
   );
 
@@ -151,23 +184,29 @@ function makeCard(it, isNew) {
   if (isNew) setTimeout(() => card.classList.remove("flash"), 3000);
 
   const picture = it.photo ? '<img src="' + it.photo + '" alt="">' : '<div class="noimg">No photo</div>';
-  const badge = it.status === "returned"
-    ? '<span class="badge returned">RETURNED</span>'
-    : '<span class="badge ' + it.type + '">' + it.type.toUpperCase() + "</span>";
+  let badge = '<span class="badge ' + it.type + '">' + it.type.toUpperCase() + "</span>";
+  if (it.status === "claimed") badge += '<span class="badge claimed">CLAIMED</span>';
+  if (it.status === "returned") badge = '<span class="badge returned">RETURNED</span>';
   card.innerHTML = picture +
     '<div class="info">' + badge + "<b>" + safe(it.title) + "</b><br>" +
     '<span class="muted">' + safe(it.category) + " · " + safe(it.place) + " · " + safe(it.date) + "</span>" +
     (it.contact ? "<br>Contact: " + safe(it.contact) : "") +
     (it.aiDescription ? '<div class="ai">AI: ' + safe(it.aiDescription) + "</div>" : "") +
+    (it.status === "claimed" ? '<div class="claim">' + (it.type === "found" ? "Claimed by: " : "Found by: ") + safe(it.claimedBy) +
+      ". Go to the college office. The office asks a secret detail (what is inside, a sticker, a scratch) before handing it over.</div>" : "") +
+    (it.status === "returned" && it.handedOverTo ? '<div class="claim done">Handed over to ' + safe(it.handedOverTo) +
+      " by " + safe(it.handedOverBy) + (it.returnedAt ? " on " + it.returnedAt.toDate().toLocaleDateString() : "") + "</div>" : "") +
     '<div class="actions"></div></div>';
 
   const actions = card.querySelector(".actions");
+  // Everyone: claim. Only admins: hand over, reject a claim, delete.
   if (it.status === "open") {
-    addButton(actions, "Mark as returned", "", () => markReturned(it.id));
+    addButton(actions, it.type === "found" ? "This is mine" : "I found this", "claimbtn", () => claimItem(it));
     if (AI_MATCHING) addButton(actions, "Find matches", "light", () => findMatchesFor(it));
-  } else {
-    addButton(actions, "Delete", "danger", () => removeItem(it.id));
   }
+  if (adminEmail && it.status !== "returned") addButton(actions, "Hand over", "", () => markReturned(it));
+  if (adminEmail && it.status === "claimed") addButton(actions, "Not the owner", "light", () => rejectClaim(it.id));
+  if (adminEmail) addButton(actions, "Delete", "danger", () => removeItem(it.id));
   return card;
 }
 
@@ -301,6 +340,30 @@ function showMatches(matches) {
     $("matchList").append(box);
   }
 }
+
+// ---------- 6b. ADMIN SIGN-IN (college office) ----------
+// Admins sign in with Google. The app checks for their email in the "admins" collection.
+// The security rules check the same list, so nobody else can hand over or delete.
+$("adminBtn").addEventListener("click", async () => {
+  if (auth.currentUser) return signOut(auth);
+  try { await signInWithPopup(auth, new GoogleAuthProvider()); }
+  catch (error) { alert(error.code === "auth/unauthorized-domain"
+    ? "Add your Vercel address in Firebase > Authentication > Settings > Authorized domains."
+    : error.code === "auth/operation-not-allowed" || error.code === "auth/configuration-not-found"
+    ? "Turn on Google sign-in in Firebase > Authentication > Sign-in method."
+    : "Sign-in did not work: " + error.code); }
+});
+
+onAuthStateChanged(auth, async (user) => {
+  adminEmail = "";
+  if (user) {
+    const adminDoc = await getDoc(doc(db, "admins", user.email)).catch(() => null);
+    if (adminDoc && adminDoc.exists()) adminEmail = user.email;
+  }
+  $("adminBtn").textContent = user ? "Sign out" : "Admin sign in";
+  $("adminInfo").textContent = !user ? "" : adminEmail ? "Admin: " + user.email : user.email + " is not an admin";
+  showList();
+});
 
 // ---------- 7. DESKTOP APP (install button) ----------
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");

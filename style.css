@@ -50,3 +50,9 @@ header button { background: #facc15; color: #0f172a; font-weight: bold; }
 footer { text-align: center; font-size: 13px; color: #64748b; padding: 16px; }
 .match.related { display: flex; gap: 8px; align-items: center; border-left-color: #16a34a; background: #f0fdf4; }
 .match.related img { width: 48px; height: 48px; object-fit: cover; border-radius: 4px; }
+.badge.claimed { background: #d97706; }
+.claim { background: #fffbeb; border: 1px solid #fcd34d; border-radius: 6px; padding: 6px 8px; margin-top: 6px; font-size: 13px; }
+button.claimbtn { background: #d97706; }
+.headbtns { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+header button.light { background: #e2e8f0; color: #0f172a; font-weight: normal; }
+.claim.done { background: #f1f5f9; border-color: #cbd5e1; }

@@ -15,7 +15,11 @@
       <h1>Campus Lost and Found</h1>
       <p><span id="live" class="live off">Connecting...</span> Everyone sees the same list. New reports appear instantly.</p>
     </div>
-    <button id="installBtn" hidden>Install as desktop app</button>
+    <div class="headbtns">
+      <span id="adminInfo"></span>
+      <button id="adminBtn" class="light">Admin sign in</button>
+      <button id="installBtn" hidden>Install as desktop app</button>
+    </div>
   </header>
 
   <div id="setupMsg" class="warning" hidden></div>
@@ -83,6 +87,7 @@
         <select id="fPlace"><option value="">All places</option></select>
         <select id="fStatus">
           <option value="open">Not returned yet</option>
+          <option value="claimed">Claimed</option>
           <option value="returned">Returned</option>
           <option value="">Everything</option>
         </select>
