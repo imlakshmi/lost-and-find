@@ -5,7 +5,6 @@ import {
   getFirestore, collection, addDoc, onSnapshot, query, orderBy, limit,
   doc, updateDoc, deleteDoc, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
-import { firebaseConfig, AI_MATCHING } from "./firebase-config.js";
 
 const CATEGORIES = ["Wallet or bag", "Phone or electronics", "Keys", "ID card", "Bottle", "Books or stationery", "Clothing", "Other"];
 const PLACES = ["Library", "Canteen", "Classroom block", "Computer lab", "Ground", "Parking", "Hostel", "Other"];
@@ -21,7 +20,15 @@ for (const p of PLACES) { $("place").add(new Option(p)); $("fPlace").add(new Opt
 $("date").value = new Date().toISOString().slice(0, 10);
 
 // ---------- 1. Connect to Firebase ----------
-if (firebaseConfig.projectId === "PASTE_HERE") {
+// Read your settings. If firebase-config.js has a typing mistake, show a clear message.
+let firebaseConfig, AI_MATCHING;
+try {
+  ({ firebaseConfig, AI_MATCHING } = await import("./firebase-config.js"));
+} catch (error) {
+  showSetup("<b>firebase-config.js has a typing mistake</b>, so the app cannot start. Check that every value is inside \"quotes\", every line ends with a comma, and the file still starts with <b>export const firebaseConfig = {</b>.<br><small>" + safe(error.message) + "</small>");
+  throw error;
+}
+if (!firebaseConfig || !firebaseConfig.projectId || firebaseConfig.projectId === "PASTE_HERE") {
   showSetup("Step 2 is not done yet: open <b>firebase-config.js</b> and paste your Firebase settings.");
   throw new Error("Firebase settings missing");
 }
@@ -41,6 +48,7 @@ onSnapshot(newestFirst, (snapshot) => {
   });
   allItems = snapshot.docs.map((d) => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }));
   showList(newIds);
+  showRelated();
   firstLoad = false;
 }, (error) => {
   $("live").textContent = "Offline";
@@ -93,6 +101,8 @@ $("itemForm").addEventListener("submit", async (event) => {
     $("date").value = new Date().toISOString().slice(0, 10);
     photoData = "";
     $("preview").hidden = true;
+    categoryChosenByUser = false;
+    showRelated();
     if (matches) showMatches(matches);
   } catch (error) {
     setMsg(explain(error), "error");
@@ -169,6 +179,80 @@ function addButton(parent, text, style, onClick) {
   parent.append(b);
 }
 
+// ---------- 5b. RELATED ITEMS while typing (no AI needed) ----------
+// Example: type "bottle" in a LOST report and see every FOUND bottle that is not returned yet.
+const CATEGORY_WORDS = {
+  "Bottle": ["bottle", "flask", "tumbler", "sipper"],
+  "Keys": ["key", "keys", "keychain"],
+  "ID card": ["id", "card", "badge", "lanyard"],
+  "Phone or electronics": ["phone", "mobile", "charger", "earphone", "earphones", "earbuds", "headphone", "laptop", "calculator", "watch", "pendrive", "cable"],
+  "Wallet or bag": ["wallet", "purse", "bag", "backpack", "pouch"],
+  "Books or stationery": ["book", "notebook", "pen", "pencil", "record", "file", "diary"],
+  "Clothing": ["shirt", "jacket", "hoodie", "sweater", "cap", "scarf", "umbrella", "shoe", "shoes"]
+};
+let categoryChosenByUser = false;
+$("category").addEventListener("change", () => { categoryChosenByUser = true; showRelated(); });
+$("place").addEventListener("change", showRelated);
+$("title").addEventListener("input", () => { guessCategory(); showRelated(); });
+document.querySelectorAll("input[name=type]").forEach((r) => r.addEventListener("change", showRelated));
+
+function wordsOf(text) {
+  return String(text || "").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 2);
+}
+
+// Pick the category automatically from the words typed (until the user picks one)
+function guessCategory() {
+  if (categoryChosenByUser) return;
+  const words = wordsOf($("title").value);
+  for (const [category, list] of Object.entries(CATEGORY_WORDS)) {
+    if (words.some((w) => list.includes(w))) { $("category").value = category; return; }
+  }
+}
+
+function showRelated() {
+  const title = $("title").value.trim();
+  if (title.length < 3 && !categoryChosenByUser) { $("relatedBox").hidden = true; return; }
+
+  const type = document.querySelector("input[name=type]:checked").value;
+  const opposite = type === "lost" ? "found" : "lost";
+  const myWords = wordsOf(title);
+
+  const scored = allItems
+    .filter((it) => it.type === opposite && it.status === "open")
+    .map((it) => {
+      const theirWords = wordsOf(it.title + " " + it.aiDescription);
+      let score = 0;
+      if (it.category === $("category").value) score += 2;
+      score += 2 * myWords.filter((w) => theirWords.includes(w)).length;
+      if (it.place === $("place").value) score += 1;
+      return { it, score };
+    })
+    .filter((x) => x.score >= 2)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5);
+
+  $("relatedBox").hidden = false;
+  $("relatedTitle").textContent = (type === "lost" ? "Found items" : "Lost reports") + " that may match (" + scored.length + ")";
+  $("relatedList").innerHTML = scored.length ? "" : '<p class="muted">Nothing similar has been reported yet.</p>';
+  for (const { it } of scored) {
+    const box = document.createElement("div");
+    box.className = "match related";
+    box.innerHTML = (it.photo ? '<img src="' + it.photo + '" alt="">' : "") +
+      "<div><b>" + safe(it.title) + "</b><br><span class=\"muted\">" + it.type + " at " + safe(it.place) + " on " + safe(it.date) +
+      (it.contact ? " · " + safe(it.contact) : "") + "</span></div>";
+    box.onclick = () => goToItem(it.id);
+    $("relatedList").append(box);
+  }
+}
+
+// Clear the filters and jump to one report in the list
+function goToItem(id) {
+  $("fStatus").value = ""; $("fType").value = ""; $("fCategory").value = ""; $("fPlace").value = ""; $("fSearch").value = "";
+  showList();
+  const card = $("item-" + id);
+  if (card) { card.scrollIntoView({ behavior: "smooth", block: "center" }); card.classList.add("flash"); setTimeout(() => card.classList.remove("flash"), 2000); }
+}
+
 // ---------- 6. AI MATCHING (ready code: switch on in firebase-config.js) ----------
 async function askAI(item, skipId) {
   const opposite = item.type === "lost" ? "found" : "lost";
@@ -213,12 +297,7 @@ function showMatches(matches) {
     box.className = "match";
     box.innerHTML = "<b>" + m.score + "% match:</b> " + safe(it.title) + " (" + it.type + " at " + safe(it.place) + ")<br>" +
       '<span class="muted">' + safe(m.reason) + "</span>";
-    box.onclick = () => {
-      $("fStatus").value = ""; $("fType").value = ""; $("fCategory").value = ""; $("fPlace").value = ""; $("fSearch").value = "";
-      showList();
-      const card = $("item-" + it.id);
-      if (card) { card.scrollIntoView({ behavior: "smooth", block: "center" }); card.classList.add("flash"); setTimeout(() => card.classList.remove("flash"), 2000); }
-    };
+    box.onclick = () => goToItem(it.id);
     $("matchList").append(box);
   }
 }
